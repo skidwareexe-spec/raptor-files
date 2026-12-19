@@ -25,12 +25,18 @@ use uuid::Uuid;
 #[derive(Clone)]
 struct AppState {
     data_dir: PathBuf,
-    public_url: Option<String>,
+    public_url: String,
     discord_client_id: String,
     discord_client_secret: String,
     discord_redirect_uri: String,
     admin_discord_ids: Vec<String>,
     http: reqwest::Client,
+}
+
+impl AppState {
+    fn oauth_configured(&self) -> bool {
+        !self.discord_client_id.is_empty() && !self.discord_client_secret.is_empty()
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -42,6 +48,7 @@ struct FileMeta {
     uploaded_at: u64,
 }
 
+#[allow(dead_code)]
 #[derive(Serialize, Deserialize, Clone, Default)]
 struct UserSession {
     discord_id: String,
@@ -63,19 +70,8 @@ fn now_secs() -> u64 {
         .as_secs()
 }
 
-fn base_url(headers: &HeaderMap, state: &AppState) -> String {
-    if let Some(u) = &state.public_url {
-        return u.trim_end_matches('/').to_string();
-    }
-    let proto = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("http");
-    let host = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("127.0.0.1:8080");
-    format!("{}://{}", proto, host)
+fn base_url(_headers: &HeaderMap, state: &AppState) -> String {
+    state.public_url.trim_end_matches('/').to_string()
 }
 
 async fn save_meta(state: &AppState, meta: &FileMeta) -> std::io::Result<()> {
@@ -145,67 +141,9 @@ async fn index(session: Session) -> Result<Html<String>, Redirect> {
     } else {
         ""
     };
-    let html = format!(
-        r#"<!doctype html>
-<html>
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Raptor Files</title>
-<script src="https://cdn.tailwindcss.com"></script>
-</head>
-<body class="bg-slate-950 text-slate-100 min-h-screen">
-<header class="border-b border-slate-800 bg-slate-900/60">
-  <div class="max-w-5xl mx-auto px-6 py-4 flex items-center justify-between">
-    <div class="flex items-center gap-3">
-      <span class="text-2xl">📦</span>
-      <h1 class="text-lg font-semibold">Raptor Files</h1>
-    </div>
-    <div class="flex items-center gap-4 text-sm">
-      <span class="text-slate-400">Signed in as <span class="text-slate-200 font-medium">{username}</span></span>
-      <a href="/auth/logout" class="rounded-lg border border-slate-700 px-3 py-1.5 text-slate-300 hover:border-slate-500 hover:text-white transition">Logout</a>
-    </div>
-  </div>
-</header>
-
-<main class="max-w-xl mx-auto px-6 py-16">
-  <div class="rounded-2xl border border-slate-800 bg-slate-900/70 p-8 shadow-xl">
-    <h2 class="text-xl font-semibold mb-1">Upload a file</h2>
-    <p class="text-sm text-slate-400 mb-6">Fast self-hosted file drop.</p>
-    <input id="file" type="file" class="block w-full text-sm text-slate-300 file:mr-4 file:rounded-lg file:border-0 file:bg-blue-600 file:px-4 file:py-2 file:text-sm file:font-semibold file:text-white hover:file:bg-blue-500 mb-4">
-    <button id="btn" onclick="send()" class="w-full rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-blue-500 disabled:opacity-60">Upload</button>
-    <div id="out" class="mt-5 text-sm text-slate-300 break-all"></div>
-    <div class="mt-6 text-right">{admin_link}</div>
-  </div>
-</main>
-<script>
-async function send() {{
-  const f = document.getElementById('file').files[0];
-  if (!f) {{ document.getElementById('out').textContent = '❌ Choose a file first'; return; }}
-  const btn = document.getElementById('btn');
-  const out = document.getElementById('out');
-  btn.disabled = true;
-  out.textContent = 'Uploading...';
-  const fd = new FormData();
-  fd.append('file', f);
-  try {{
-    const res = await fetch('/upload', {{ method: 'POST', body: fd }});
-    const text = await res.text();
-    let data; try {{ data = JSON.parse(text); }} catch {{ data = {{ error: text || ('HTTP ' + res.status) }}; }}
-    if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
-    out.innerHTML = '✅ Uploaded<br>Page: <a class="text-blue-400 underline" href="' + data.page + '" target="_blank">' + data.page + '</a><br>Direct: <a class="text-blue-400 underline" href="' + data.direct + '" target="_blank">' + data.direct + '</a>';
-  }} catch (e) {{
-    out.textContent = '❌ ' + e.message;
-  }} finally {{
-    btn.disabled = false;
-  }}
-}}
-</script>
-</body>
-</html>"#,
-        username = html_escape(&user.username),
-        admin_link = admin_link,
-    );
+    let html = INDEX_HTML
+        .replace("__USERNAME__", &html_escape(&user.username))
+        .replace("__ADMIN_LINK__", admin_link);
     Ok(Html(html))
 }
 
@@ -214,27 +152,43 @@ struct LoginQuery {
     error: Option<String>,
 }
 
-async fn login_page(session: Session, Query(q): Query<LoginQuery>) -> Result<Response, Redirect> {
+async fn login_page(
+    State(state): State<Arc<AppState>>,
+    session: Session,
+    Query(q): Query<LoginQuery>,
+) -> Result<Response, Redirect> {
     if current_user(&session).await.is_some() {
         return Err(Redirect::to("/"));
     }
+
+    let config_warn = if state.oauth_configured() {
+        ""
+    } else {
+        r#"<div class="mb-6 rounded-lg border border-amber-700 bg-amber-950/40 p-4 text-left text-xs text-amber-300">
+        <div class="font-semibold mb-1">Missing Discord OAuth configuration</div>
+        Add <code>DISCORD_CLIENT_ID</code> and <code>DISCORD_CLIENT_SECRET</code> in the Altare console under Variables, then redeploy.
+        </div>"#
+    };
+
     let err_msg = match q.error.as_deref() {
-        Some("not_admin") => r#"<p class="mt-4 text-sm text-rose-400">You do not have admin access.</p>"#,
+        Some("not_admin") => {
+            r#"<p class="mt-4 text-sm text-rose-400">Your Discord account is not allowed to access that page.</p>"#
+        }
+        Some("missing_config") => {
+            r#"<p class="mt-4 text-sm text-rose-400">Discord login is not configured on the server yet.</p>"#
+        }
         _ => "",
     };
-    let html = LOGIN_HTML.replace("{{ERR}}", err_msg);
-    Ok(Html(html).into_response())
-}
 
-#[derive(Deserialize, Default)]
-struct KeyQuery {
-    key: Option<String>,
+    let html = LOGIN_HTML
+        .replace("__CONFIG_WARN__", config_warn)
+        .replace("__ERR__", err_msg);
+    Ok(Html(html).into_response())
 }
 
 async fn upload(
     State(state): State<Arc<AppState>>,
     session: Session,
-    _query: Query<KeyQuery>,
     headers: HeaderMap,
     mut multipart: Multipart,
 ) -> Result<Response, Response> {
@@ -360,37 +314,11 @@ async fn download_page(
     let base = base_url(&headers, &state);
     let direct = format!("{}/dl/{}", base, meta.id);
 
-    let html = format!(
-        r#"<!doctype html>
-<html>
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{name} — Raptor Files</title>
-<style>
-body {{ background:#0b0d12; color:#e6e8ee; font-family:system-ui,sans-serif; display:flex; align-items:center; justify-content:center; min-height:100vh; margin:0; }}
-.card {{ background:#151923; border:1px solid #262c3a; border-radius:14px; padding:28px; max-width:560px; width:92%; }}
-h1 {{ font-size:18px; margin:0 0 8px; word-break:break-all; }}
-.meta {{ color:#8b93a7; font-size:13px; margin-bottom:20px; }}
-a.btn {{ display:inline-block; background:#3b82f6; color:#fff; text-decoration:none; padding:12px 18px; border-radius:10px; font-weight:600; }}
-a.btn:hover {{ background:#2563eb; }}
-code {{ color:#a7b0c4; font-size:12px; word-break:break-all; display:block; background:#0f131b; padding:10px; border-radius:8px; margin-top:14px; }}
-</style>
-</head>
-<body>
-<div class="card">
-<h1>{name}</h1>
-<div class="meta">{size} bytes • uploaded {ts}</div>
-<a class="btn" href="{direct}">Download</a>
-<code>{direct}</code>
-</div>
-</body>
-</html>"#,
-        name = html_escape(&meta.original_name),
-        size = meta.size,
-        ts = meta.uploaded_at,
-        direct = direct,
-    );
+    let html = DOWNLOAD_HTML
+        .replace("__NAME__", &html_escape(&meta.original_name))
+        .replace("__SIZE__", &meta.size.to_string())
+        .replace("__TS__", &meta.uploaded_at.to_string())
+        .replace("__DIRECT__", &html_escape(&direct));
 
     Ok(Html(html))
 }
@@ -462,19 +390,31 @@ async fn fallback_404() -> impl IntoResponse {
 
 // --- Discord OAuth (website login only, no bot) ---
 
+fn build_oauth_client(state: &AppState) -> Option<BasicClient> {
+    if !state.oauth_configured() {
+        return None;
+    }
+    Some(
+        BasicClient::new(ClientId::new(state.discord_client_id.clone()))
+            .set_client_secret(ClientSecret::new(state.discord_client_secret.clone()))
+            .set_auth_uri(
+                AuthUrl::new("https://discord.com/api/oauth2/authorize".to_string()).unwrap(),
+            )
+            .set_token_uri(
+                TokenUrl::new("https://discord.com/api/oauth2/token".to_string()).unwrap(),
+            )
+            .set_redirect_uri(RedirectUrl::new(state.discord_redirect_uri.clone()).unwrap()),
+    )
+}
+
 async fn auth_discord(
     State(state): State<Arc<AppState>>,
     session: Session,
 ) -> Result<Redirect, ApiError> {
-    let oauth_client = BasicClient::new(ClientId::new(state.discord_client_id.clone()))
-        .set_client_secret(ClientSecret::new(state.discord_client_secret.clone()))
-        .set_auth_uri(
-            AuthUrl::new("https://discord.com/api/oauth2/authorize".to_string()).unwrap(),
-        )
-        .set_token_uri(
-            TokenUrl::new("https://discord.com/api/oauth2/token".to_string()).unwrap(),
-        )
-        .set_redirect_uri(RedirectUrl::new(state.discord_redirect_uri.clone()).unwrap());
+    let oauth_client = match build_oauth_client(&state) {
+        Some(c) => c,
+        None => return Ok(Redirect::to("/login?error=missing_config")),
+    };
 
     let (pkce_challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
 
@@ -518,15 +458,10 @@ async fn auth_discord_callback(
         return Err(err(StatusCode::BAD_REQUEST, "Invalid state"));
     }
 
-    let oauth_client = BasicClient::new(ClientId::new(state.discord_client_id.clone()))
-        .set_client_secret(ClientSecret::new(state.discord_client_secret.clone()))
-        .set_auth_uri(
-            AuthUrl::new("https://discord.com/api/oauth2/authorize".to_string()).unwrap(),
-        )
-        .set_token_uri(
-            TokenUrl::new("https://discord.com/api/oauth2/token".to_string()).unwrap(),
-        )
-        .set_redirect_uri(RedirectUrl::new(state.discord_redirect_uri.clone()).unwrap());
+    let oauth_client = match build_oauth_client(&state) {
+        Some(c) => c,
+        None => return Ok(Redirect::to("/login?error=missing_config")),
+    };
 
     let token = oauth_client
         .exchange_code(AuthorizationCode::new(params.code))
@@ -600,109 +535,38 @@ async fn admin_dashboard(
 
     let total_size: u64 = files.iter().map(|f| f.size).sum();
 
-    let rows: String = files
-        .iter()
-        .map(|f| {
-            format!(
-                r#"<tr class="border-b border-slate-800 hover:bg-slate-900/60">
-                    <td class="px-4 py-3 text-sm text-slate-200 break-all">{name}</td>
-                    <td class="px-4 py-3 text-sm text-slate-400">{size}</td>
-                    <td class="px-4 py-3 text-sm text-slate-400">{ts}</td>
-                    <td class="px-4 py-3 text-sm space-x-3">
-                        <a href="/d/{id}" target="_blank" class="text-blue-400 hover:text-blue-300">Page</a>
-                        <a href="/dl/{id}" class="text-emerald-400 hover:text-emerald-300">Download</a>
-                        <button onclick="del('{id}')" class="text-rose-400 hover:text-rose-300">Delete</button>
-                    </td>
-                </tr>"#,
-                name = html_escape(&f.original_name),
-                size = human_size(f.size),
-                ts = f.uploaded_at,
-                id = f.id,
-            )
-        })
-        .collect();
+    let rows: String = if files.is_empty() {
+        r#"<tr><td colspan="4" class="px-4 py-6 text-center text-slate-500">No files uploaded yet.</td></tr>"#.to_string()
+    } else {
+        files
+            .iter()
+            .map(|f| {
+                format!(
+                    r#"<tr class="border-b border-slate-800 hover:bg-slate-900/60">
+                        <td class="px-4 py-3 text-sm text-slate-200 break-all">{name}</td>
+                        <td class="px-4 py-3 text-sm text-slate-400">{size}</td>
+                        <td class="px-4 py-3 text-sm text-slate-400">{ts}</td>
+                        <td class="px-4 py-3 text-sm space-x-3">
+                            <a href="/d/{id}" target="_blank" class="text-blue-400 hover:text-blue-300">Page</a>
+                            <a href="/dl/{id}" class="text-emerald-400 hover:text-emerald-300">Download</a>
+                            <button onclick="del('{id}')" class="text-rose-400 hover:text-rose-300">Delete</button>
+                        </td>
+                    </tr>"#,
+                    name = html_escape(&f.original_name),
+                    size = human_size(f.size),
+                    ts = f.uploaded_at,
+                    id = f.id,
+                )
+            })
+            .collect()
+    };
 
-    let html = format!(
-        r#"<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Admin — Raptor Files</title>
-<script src="https://cdn.tailwindcss.com"></script>
-</head>
-<body class="bg-slate-950 text-slate-100 min-h-screen">
-<header class="border-b border-slate-800 bg-slate-900/60 backdrop-blur">
-  <div class="max-w-6xl mx-auto px-6 py-4 flex items-center justify-between">
-    <div class="flex items-center gap-3">
-      <span class="text-2xl">📦</span>
-      <h1 class="text-xl font-semibold tracking-tight">Raptor Files Admin</h1>
-    </div>
-    <div class="flex items-center gap-4 text-sm">
-      <span class="text-slate-400">Signed in as <span class="text-slate-200 font-medium">{username}</span></span>
-      <a href="/" class="text-slate-300 hover:text-white">Upload page</a>
-      <a href="/auth/logout" class="rounded-lg border border-slate-700 px-3 py-1.5 text-slate-300 hover:border-slate-500 hover:text-white transition">Logout</a>
-    </div>
-  </div>
-</header>
-<main class="max-w-6xl mx-auto px-6 py-10 space-y-8">
-  <section class="grid gap-4 sm:grid-cols-3">
-    <div class="rounded-xl border border-slate-800 bg-slate-900/50 p-5">
-      <div class="text-xs uppercase tracking-wide text-slate-500">Total files</div>
-      <div class="mt-2 text-3xl font-semibold">{file_count}</div>
-    </div>
-    <div class="rounded-xl border border-slate-800 bg-slate-900/50 p-5">
-      <div class="text-xs uppercase tracking-wide text-slate-500">Total size</div>
-      <div class="mt-2 text-3xl font-semibold">{total_size}</div>
-    </div>
-    <div class="rounded-xl border border-slate-800 bg-slate-900/50 p-5">
-      <div class="text-xs uppercase tracking-wide text-slate-500">Public URL</div>
-      <div class="mt-2 text-sm text-slate-300 break-all">{public_url}</div>
-    </div>
-  </section>
-
-  <section class="rounded-xl border border-slate-800 bg-slate-900/40 overflow-hidden">
-    <div class="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
-      <h2 class="font-semibold">Uploaded files</h2>
-    </div>
-    <div class="overflow-x-auto">
-      <table class="w-full text-left">
-        <thead class="text-xs uppercase tracking-wide text-slate-500 bg-slate-950/60">
-          <tr>
-            <th class="px-4 py-3">Name</th>
-            <th class="px-4 py-3">Size</th>
-            <th class="px-4 py-3">Uploaded</th>
-            <th class="px-4 py-3">Actions</th>
-          </tr>
-        </thead>
-        <tbody>
-          {rows}
-        </tbody>
-      </table>
-    </div>
-  </section>
-</main>
-<script>
-async function del(id) {{
-  if (!confirm('Delete this file permanently?')) return;
-  const res = await fetch('/admin/delete/' + id, {{ method: 'POST' }});
-  if (res.ok) location.reload();
-  else alert('Delete failed');
-}}
-</script>
-</body>
-</html>"#,
-        username = html_escape(&user.username),
-        file_count = files.len(),
-        total_size = human_size(total_size),
-        public_url = html_escape(
-            &state
-                .public_url
-                .clone()
-                .unwrap_or_else(|| "http://localhost:8080".into())
-        ),
-        rows = rows,
-    );
+    let html = ADMIN_HTML
+        .replace("__USERNAME__", &html_escape(&user.username))
+        .replace("__FILE_COUNT__", &files.len().to_string())
+        .replace("__TOTAL_SIZE__", &human_size(total_size))
+        .replace("__PUBLIC_URL__", &html_escape(&state.public_url))
+        .replace("__ROWS__", &rows);
 
     Ok(Html(html).into_response())
 }
@@ -767,16 +631,24 @@ async fn main() {
 
     let public_url = std::env::var("PUBLIC_URL")
         .ok()
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "https://raptor-files.go.altare.global".to_string());
 
-    let discord_client_id =
-        std::env::var("DISCORD_CLIENT_ID").expect("missing DISCORD_CLIENT_ID");
-    let discord_client_secret =
-        std::env::var("DISCORD_CLIENT_SECRET").expect("missing DISCORD_CLIENT_SECRET");
+    let discord_client_id = std::env::var("DISCORD_CLIENT_ID")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+
+    let discord_client_secret = std::env::var("DISCORD_CLIENT_SECRET")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+
     let discord_redirect_uri = std::env::var("DISCORD_REDIRECT_URI")
-        .unwrap_or_else(|_| "https://raptor-files.go.altare.global/auth/discord/callback".into());
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "https://raptor-files.go.altare.global/auth/discord/callback".to_string());
 
-    // Allowed admin Discord IDs.
     let mut admin_discord_ids: Vec<String> = std::env::var("ADMIN_DISCORD_IDS")
         .ok()
         .map(|s| {
@@ -800,25 +672,19 @@ async fn main() {
         }
     }
 
-    println!("Admin Discord IDs: {:?}", admin_discord_ids);
-
     let http = reqwest::Client::new();
 
     let state = Arc::new(AppState {
         data_dir,
         public_url: public_url.clone(),
-        discord_client_id,
-        discord_client_secret,
+        discord_client_id: discord_client_id.clone(),
+        discord_client_secret: discord_client_secret.clone(),
         discord_redirect_uri,
-        admin_discord_ids,
+        admin_discord_ids: admin_discord_ids.clone(),
         http,
     });
 
-    let secure_cookies = public_url
-        .as_deref()
-        .map(|u| u.starts_with("https://"))
-        .unwrap_or(false);
-
+    let secure_cookies = public_url.starts_with("https://");
     let session_layer =
         SessionManagerLayer::new(MemoryStore::default()).with_secure(secure_cookies);
 
@@ -840,13 +706,183 @@ async fn main() {
         .with_state(state);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
+
+    println!("Public URL: {}", public_url);
+    println!("Admin Discord IDs: {:?}", admin_discord_ids);
+    if discord_client_id.is_empty() || discord_client_secret.is_empty() {
+        println!("WARNING: DISCORD_CLIENT_ID or DISCORD_CLIENT_SECRET is missing. Add them in Altare console -> Variables.");
+    } else {
+        println!("Discord OAuth: configured");
+    }
     println!("Raptor Files listening on http://0.0.0.0:{}", port);
 
-    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
-    axum::serve(listener, app).await.unwrap();
+    match tokio::net::TcpListener::bind(addr).await {
+        Ok(listener) => {
+            if let Err(e) = axum::serve(listener, app).await {
+                eprintln!("Server error: {e}");
+            }
+        }
+        Err(e) => {
+            eprintln!("Failed to bind port {}: {e}", port);
+        }
+    }
 }
 
 // --- HTML templates ---
+
+const INDEX_HTML: &str = r#"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Raptor Files</title>
+<script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen">
+<header class="border-b border-slate-800 bg-slate-900/60">
+  <div class="max-w-5xl mx-auto px-6 py-4 flex items-center justify-between">
+    <div class="flex items-center gap-3">
+      <span class="text-2xl">📦</span>
+      <h1 class="text-lg font-semibold">Raptor Files</h1>
+    </div>
+    <div class="flex items-center gap-4 text-sm">
+      <span class="text-slate-400">Signed in as <span class="text-slate-200 font-medium">__USERNAME__</span></span>
+      <a href="/auth/logout" class="rounded-lg border border-slate-700 px-3 py-1.5 text-slate-300 hover:border-slate-500 hover:text-white transition">Logout</a>
+    </div>
+  </div>
+</header>
+
+<main class="max-w-xl mx-auto px-6 py-16">
+  <div class="rounded-2xl border border-slate-800 bg-slate-900/70 p-8 shadow-xl">
+    <h2 class="text-xl font-semibold mb-1">Upload a file</h2>
+    <p class="text-sm text-slate-400 mb-6">Fast self-hosted file drop.</p>
+    <input id="file" type="file" class="block w-full text-sm text-slate-300 file:mr-4 file:rounded-lg file:border-0 file:bg-blue-600 file:px-4 file:py-2 file:text-sm file:font-semibold file:text-white hover:file:bg-blue-500 mb-4">
+    <button id="btn" onclick="send()" class="w-full rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-blue-500 disabled:opacity-60">Upload</button>
+    <div id="out" class="mt-5 text-sm text-slate-300 break-all"></div>
+    <div class="mt-6 text-right">__ADMIN_LINK__</div>
+  </div>
+</main>
+<script>
+async function send() {
+  const f = document.getElementById('file').files[0];
+  if (!f) { document.getElementById('out').textContent = '❌ Choose a file first'; return; }
+  const btn = document.getElementById('btn');
+  const out = document.getElementById('out');
+  btn.disabled = true;
+  out.textContent = 'Uploading...';
+  const fd = new FormData();
+  fd.append('file', f);
+  try {
+    const res = await fetch('/upload', { method: 'POST', body: fd });
+    const text = await res.text();
+    let data; try { data = JSON.parse(text); } catch { data = { error: text || ('HTTP ' + res.status) }; }
+    if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+    out.innerHTML = '✅ Uploaded<br>Page: <a class="text-blue-400 underline" href="' + data.page + '" target="_blank">' + data.page + '</a><br>Direct: <a class="text-blue-400 underline" href="' + data.direct + '" target="_blank">' + data.direct + '</a>';
+  } catch (e) {
+    out.textContent = '❌ ' + e.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
+</script>
+</body>
+</html>"#;
+
+const DOWNLOAD_HTML: &str = r#"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>__NAME__ — Raptor Files</title>
+<style>
+body { background:#0b0d12; color:#e6e8ee; font-family:system-ui,sans-serif; display:flex; align-items:center; justify-content:center; min-height:100vh; margin:0; }
+.card { background:#151923; border:1px solid #262c3a; border-radius:14px; padding:28px; max-width:560px; width:92%; }
+h1 { font-size:18px; margin:0 0 8px; word-break:break-all; }
+.meta { color:#8b93a7; font-size:13px; margin-bottom:20px; }
+a.btn { display:inline-block; background:#3b82f6; color:#fff; text-decoration:none; padding:12px 18px; border-radius:10px; font-weight:600; }
+a.btn:hover { background:#2563eb; }
+code { color:#a7b0c4; font-size:12px; word-break:break-all; display:block; background:#0f131b; padding:10px; border-radius:8px; margin-top:14px; }
+</style>
+</head>
+<body>
+<div class="card">
+<h1>__NAME__</h1>
+<div class="meta">__SIZE__ bytes • uploaded __TS__</div>
+<a class="btn" href="__DIRECT__">Download</a>
+<code>__DIRECT__</code>
+</div>
+</body>
+</html>"#;
+
+const ADMIN_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Admin — Raptor Files</title>
+<script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen">
+<header class="border-b border-slate-800 bg-slate-900/60 backdrop-blur">
+  <div class="max-w-6xl mx-auto px-6 py-4 flex items-center justify-between">
+    <div class="flex items-center gap-3">
+      <span class="text-2xl">📦</span>
+      <h1 class="text-xl font-semibold tracking-tight">Raptor Files Admin</h1>
+    </div>
+    <div class="flex items-center gap-4 text-sm">
+      <span class="text-slate-400">Signed in as <span class="text-slate-200 font-medium">__USERNAME__</span></span>
+      <a href="/" class="text-slate-300 hover:text-white">Upload page</a>
+      <a href="/auth/logout" class="rounded-lg border border-slate-700 px-3 py-1.5 text-slate-300 hover:border-slate-500 hover:text-white transition">Logout</a>
+    </div>
+  </div>
+</header>
+<main class="max-w-6xl mx-auto px-6 py-10 space-y-8">
+  <section class="grid gap-4 sm:grid-cols-3">
+    <div class="rounded-xl border border-slate-800 bg-slate-900/50 p-5">
+      <div class="text-xs uppercase tracking-wide text-slate-500">Total files</div>
+      <div class="mt-2 text-3xl font-semibold">__FILE_COUNT__</div>
+    </div>
+    <div class="rounded-xl border border-slate-800 bg-slate-900/50 p-5">
+      <div class="text-xs uppercase tracking-wide text-slate-500">Total size</div>
+      <div class="mt-2 text-3xl font-semibold">__TOTAL_SIZE__</div>
+    </div>
+    <div class="rounded-xl border border-slate-800 bg-slate-900/50 p-5">
+      <div class="text-xs uppercase tracking-wide text-slate-500">Public URL</div>
+      <div class="mt-2 text-sm text-slate-300 break-all">__PUBLIC_URL__</div>
+    </div>
+  </section>
+
+  <section class="rounded-xl border border-slate-800 bg-slate-900/40 overflow-hidden">
+    <div class="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+      <h2 class="font-semibold">Uploaded files</h2>
+    </div>
+    <div class="overflow-x-auto">
+      <table class="w-full text-left">
+        <thead class="text-xs uppercase tracking-wide text-slate-500 bg-slate-950/60">
+          <tr>
+            <th class="px-4 py-3">Name</th>
+            <th class="px-4 py-3">Size</th>
+            <th class="px-4 py-3">Uploaded</th>
+            <th class="px-4 py-3">Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          __ROWS__
+        </tbody>
+      </table>
+    </div>
+  </section>
+</main>
+<script>
+async function del(id) {
+  if (!confirm('Delete this file permanently?')) return;
+  const res = await fetch('/admin/delete/' + id, { method: 'POST' });
+  if (res.ok) location.reload();
+  else alert('Delete failed');
+}
+</script>
+</body>
+</html>"#;
 
 const LOGIN_HTML: &str = r#"<!doctype html>
 <html>
@@ -861,10 +897,11 @@ const LOGIN_HTML: &str = r#"<!doctype html>
   <div class="text-4xl mb-4">🔐</div>
   <h1 class="text-2xl font-semibold mb-2">Sign in to Raptor Files</h1>
   <p class="text-sm text-slate-400 mb-8">Use your Discord account to access this website.</p>
+  __CONFIG_WARN__
   <a href="/auth/discord" class="inline-flex items-center justify-center gap-2 w-full rounded-lg bg-indigo-600 px-5 py-3 text-sm font-semibold text-white hover:bg-indigo-500 transition">
     Login with Discord
   </a>
-  {{ERR}}
+  __ERR__
 </div>
 </body>
 </html>"#;
