@@ -26,7 +26,9 @@ use uuid::Uuid;
 struct AppState {
     data_dir: PathBuf,
     public_url: Option<String>,
-    oauth_client: BasicClient,
+    discord_client_id: String,
+    discord_client_secret: String,
+    discord_redirect_uri: String,
     admin_discord_ids: Vec<String>,
     http: reqwest::Client,
 }
@@ -464,10 +466,19 @@ async fn auth_discord(
     State(state): State<Arc<AppState>>,
     session: Session,
 ) -> Result<Redirect, ApiError> {
+    let oauth_client = BasicClient::new(ClientId::new(state.discord_client_id.clone()))
+        .set_client_secret(ClientSecret::new(state.discord_client_secret.clone()))
+        .set_auth_uri(
+            AuthUrl::new("https://discord.com/api/oauth2/authorize".to_string()).unwrap(),
+        )
+        .set_token_uri(
+            TokenUrl::new("https://discord.com/api/oauth2/token".to_string()).unwrap(),
+        )
+        .set_redirect_uri(RedirectUrl::new(state.discord_redirect_uri.clone()).unwrap());
+
     let (pkce_challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
 
-    let (auth_url, csrf_token) = state
-        .oauth_client
+    let (auth_url, csrf_token) = oauth_client
         .authorize_url(CsrfToken::new_random)
         .add_scope(Scope::new("identify".to_string()))
         .set_pkce_challenge(pkce_challenge)
@@ -507,8 +518,17 @@ async fn auth_discord_callback(
         return Err(err(StatusCode::BAD_REQUEST, "Invalid state"));
     }
 
-    let token = state
-        .oauth_client
+    let oauth_client = BasicClient::new(ClientId::new(state.discord_client_id.clone()))
+        .set_client_secret(ClientSecret::new(state.discord_client_secret.clone()))
+        .set_auth_uri(
+            AuthUrl::new("https://discord.com/api/oauth2/authorize".to_string()).unwrap(),
+        )
+        .set_token_uri(
+            TokenUrl::new("https://discord.com/api/oauth2/token".to_string()).unwrap(),
+        )
+        .set_redirect_uri(RedirectUrl::new(state.discord_redirect_uri.clone()).unwrap());
+
+    let token = oauth_client
         .exchange_code(AuthorizationCode::new(params.code))
         .set_pkce_verifier(PkceCodeVerifier::new(saved_verifier))
         .request_async(&state.http)
@@ -782,23 +802,14 @@ async fn main() {
 
     println!("Admin Discord IDs: {:?}", admin_discord_ids);
 
-    // oauth2 v5 builder API
-    let oauth_client = BasicClient::new(ClientId::new(discord_client_id))
-        .set_client_secret(ClientSecret::new(discord_client_secret))
-        .set_auth_uri(
-            AuthUrl::new("https://discord.com/api/oauth2/authorize".to_string()).unwrap(),
-        )
-        .set_token_uri(
-            TokenUrl::new("https://discord.com/api/oauth2/token".to_string()).unwrap(),
-        )
-        .set_redirect_uri(RedirectUrl::new(discord_redirect_uri).unwrap());
-
     let http = reqwest::Client::new();
 
     let state = Arc::new(AppState {
         data_dir,
         public_url: public_url.clone(),
-        oauth_client,
+        discord_client_id,
+        discord_client_secret,
+        discord_redirect_uri,
         admin_discord_ids,
         http,
     });
