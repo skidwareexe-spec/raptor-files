@@ -129,9 +129,9 @@ async fn require_admin(session: &Session) -> Result<UserSession, Response> {
                 <p>Your Discord account is not an admin on this site.</p>
                 <a href="/" style="color:#7fb0ff">Back to site</a>
                 </div></body></html>"#,
-            )
-            .into_response(),
-        )),
+            ),
+        )
+            .into_response()),
         None => Err(Redirect::to("/login").into_response()),
     }
 }
@@ -207,6 +207,11 @@ async function send() {{
     Ok(Html(html))
 }
 
+#[derive(Deserialize, Default)]
+struct LoginQuery {
+    error: Option<String>,
+}
+
 async fn login_page(session: Session, Query(q): Query<LoginQuery>) -> Result<Response, Redirect> {
     if current_user(&session).await.is_some() {
         return Err(Redirect::to("/"));
@@ -217,11 +222,6 @@ async fn login_page(session: Session, Query(q): Query<LoginQuery>) -> Result<Res
     };
     let html = LOGIN_HTML.replace("{{ERR}}", err_msg);
     Ok(Html(html).into_response())
-}
-
-#[derive(Deserialize, Default)]
-struct LoginQuery {
-    error: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -242,7 +242,11 @@ async fn upload(
 
     while let Some(mut field) = match multipart.next_field().await {
         Ok(f) => f,
-        Err(e) => return Err(err(StatusCode::BAD_REQUEST, format!("Multipart error: {e}")).into_response()),
+        Err(e) => {
+            return Err(
+                err(StatusCode::BAD_REQUEST, format!("Multipart error: {e}")).into_response(),
+            )
+        }
     } {
         let field_name = field.name().unwrap_or("").to_string();
 
@@ -262,7 +266,13 @@ async fn upload(
 
             let mut file = match File::create(&file_path).await {
                 Ok(f) => f,
-                Err(e) => return Err(err(StatusCode::INTERNAL_SERVER_ERROR, format!("Create file: {e}")).into_response()),
+                Err(e) => {
+                    return Err(err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("Create file: {e}"),
+                    )
+                    .into_response())
+                }
             };
 
             let mut size: u64 = 0;
@@ -272,21 +282,33 @@ async fn upload(
                     Ok(Some(chunk)) => {
                         if let Err(e) = file.write_all(&chunk).await {
                             let _ = fs::remove_file(&file_path).await;
-                            return Err(err(StatusCode::INTERNAL_SERVER_ERROR, format!("Write error: {e}")).into_response());
+                            return Err(err(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                format!("Write error: {e}"),
+                            )
+                            .into_response());
                         }
                         size += chunk.len() as u64;
                     }
                     Ok(None) => break,
                     Err(e) => {
                         let _ = fs::remove_file(&file_path).await;
-                        return Err(err(StatusCode::BAD_REQUEST, format!("Upload interrupted: {e}")).into_response());
+                        return Err(err(
+                            StatusCode::BAD_REQUEST,
+                            format!("Upload interrupted: {e}"),
+                        )
+                        .into_response());
                     }
                 }
             }
 
             if let Err(e) = file.flush().await {
                 let _ = fs::remove_file(&file_path).await;
-                return Err(err(StatusCode::INTERNAL_SERVER_ERROR, format!("Flush error: {e}")).into_response());
+                return Err(err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Flush error: {e}"),
+                )
+                .into_response());
             }
             drop(file);
 
@@ -299,7 +321,11 @@ async fn upload(
             };
 
             if let Err(e) = save_meta(&state, &meta).await {
-                return Err(err(StatusCode::INTERNAL_SERVER_ERROR, format!("Save meta: {e}")).into_response());
+                return Err(err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Save meta: {e}"),
+                )
+                .into_response());
             }
 
             let base = base_url(&headers, &state);
@@ -312,7 +338,8 @@ async fn upload(
                 "direct": direct_url,
                 "size": size,
                 "name": meta.original_name
-            })).into_response());
+            }))
+            .into_response());
         }
     }
 
@@ -730,7 +757,6 @@ async fn main() {
         .unwrap_or_else(|_| "https://raptor-files.go.altare.global/auth/discord/callback".into());
 
     // Allowed admin Discord IDs.
-    // Defaults to the two IDs requested; can also be overridden by ADMIN_DISCORD_IDS="id1,id2".
     let mut admin_discord_ids: Vec<String> = std::env::var("ADMIN_DISCORD_IDS")
         .ok()
         .map(|s| {
@@ -756,13 +782,16 @@ async fn main() {
 
     println!("Admin Discord IDs: {:?}", admin_discord_ids);
 
-    let oauth_client = BasicClient::new(
-        ClientId::new(discord_client_id),
-        Some(ClientSecret::new(discord_client_secret)),
-        AuthUrl::new("https://discord.com/api/oauth2/authorize".to_string()).unwrap(),
-        Some(TokenUrl::new("https://discord.com/api/oauth2/token".to_string()).unwrap()),
-    )
-    .set_redirect_uri(RedirectUrl::new(discord_redirect_uri).unwrap());
+    // oauth2 v5 builder API
+    let oauth_client = BasicClient::new(ClientId::new(discord_client_id))
+        .set_client_secret(ClientSecret::new(discord_client_secret))
+        .set_auth_uri(
+            AuthUrl::new("https://discord.com/api/oauth2/authorize".to_string()).unwrap(),
+        )
+        .set_token_uri(
+            TokenUrl::new("https://discord.com/api/oauth2/token".to_string()).unwrap(),
+        )
+        .set_redirect_uri(RedirectUrl::new(discord_redirect_uri).unwrap());
 
     let http = reqwest::Client::new();
 
