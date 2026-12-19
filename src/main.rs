@@ -2,9 +2,13 @@ use axum::{
     body::Body,
     extract::{DefaultBodyLimit, Multipart, Path, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
-    response::{Html, IntoResponse, Response},
+    response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
     Json, Router,
+};
+use oauth2::{
+    basic::BasicClient, AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken,
+    PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope, TokenResponse, TokenUrl,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -15,12 +19,16 @@ use tokio::{
 };
 use tokio_util::io::ReaderStream;
 use tower_http::cors::CorsLayer;
+use tower_sessions::{MemoryStore, Session, SessionManagerLayer};
 use uuid::Uuid;
 
 #[derive(Clone)]
 struct AppState {
     data_dir: PathBuf,
     public_url: Option<String>,
+    oauth_client: BasicClient,
+    admin_discord_ids: Vec<String>,
+    http: reqwest::Client,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -30,6 +38,14 @@ struct FileMeta {
     size: u64,
     content_type: String,
     uploaded_at: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+struct UserSession {
+    discord_id: String,
+    username: String,
+    avatar: Option<String>,
+    is_admin: bool,
 }
 
 type ApiError = (StatusCode, Json<serde_json::Value>);
@@ -72,8 +88,140 @@ async fn load_meta(state: &AppState, id: &str) -> Option<FileMeta> {
     serde_json::from_slice(&bytes).ok()
 }
 
-async fn index() -> Html<&'static str> {
-    Html(INDEX_HTML)
+async fn list_metas(state: &AppState) -> Vec<FileMeta> {
+    let mut out = Vec::new();
+    if let Ok(mut rd) = fs::read_dir(&state.data_dir).await {
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("json") {
+                if let Ok(bytes) = fs::read(&path).await {
+                    if let Ok(meta) = serde_json::from_slice::<FileMeta>(&bytes) {
+                        out.push(meta);
+                    }
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| b.uploaded_at.cmp(&a.uploaded_at));
+    out
+}
+
+async fn current_user(session: &Session) -> Option<UserSession> {
+    session.get("user").await.unwrap_or(None)
+}
+
+async fn require_login(session: &Session) -> Result<UserSession, Redirect> {
+    current_user(session)
+        .await
+        .ok_or_else(|| Redirect::to("/login"))
+}
+
+async fn require_admin(session: &Session) -> Result<UserSession, Response> {
+    let user = current_user(session).await;
+    match user {
+        Some(u) if u.is_admin => Ok(u),
+        Some(_) => Err((
+            StatusCode::FORBIDDEN,
+            Html(
+                r#"<!doctype html><html><body style="background:#0b0d12;color:#e6e8ee;font-family:system-ui;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0">
+                <div style="text-align:center">
+                <h1>403 — Not allowed</h1>
+                <p>Your Discord account is not an admin on this site.</p>
+                <a href="/" style="color:#7fb0ff">Back to site</a>
+                </div></body></html>"#,
+            )
+            .into_response(),
+        )),
+        None => Err(Redirect::to("/login").into_response()),
+    }
+}
+
+async fn index(session: Session) -> Result<Html<String>, Redirect> {
+    let user = require_login(&session).await?;
+    let admin_link = if user.is_admin {
+        r#"<a href="/admin" class="text-sm text-indigo-400 hover:text-indigo-300">Open admin panel →</a>"#
+    } else {
+        ""
+    };
+    let html = format!(
+        r#"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Raptor Files</title>
+<script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen">
+<header class="border-b border-slate-800 bg-slate-900/60">
+  <div class="max-w-5xl mx-auto px-6 py-4 flex items-center justify-between">
+    <div class="flex items-center gap-3">
+      <span class="text-2xl">📦</span>
+      <h1 class="text-lg font-semibold">Raptor Files</h1>
+    </div>
+    <div class="flex items-center gap-4 text-sm">
+      <span class="text-slate-400">Signed in as <span class="text-slate-200 font-medium">{username}</span></span>
+      <a href="/auth/logout" class="rounded-lg border border-slate-700 px-3 py-1.5 text-slate-300 hover:border-slate-500 hover:text-white transition">Logout</a>
+    </div>
+  </div>
+</header>
+
+<main class="max-w-xl mx-auto px-6 py-16">
+  <div class="rounded-2xl border border-slate-800 bg-slate-900/70 p-8 shadow-xl">
+    <h2 class="text-xl font-semibold mb-1">Upload a file</h2>
+    <p class="text-sm text-slate-400 mb-6">Fast self-hosted file drop.</p>
+    <input id="file" type="file" class="block w-full text-sm text-slate-300 file:mr-4 file:rounded-lg file:border-0 file:bg-blue-600 file:px-4 file:py-2 file:text-sm file:font-semibold file:text-white hover:file:bg-blue-500 mb-4">
+    <button id="btn" onclick="send()" class="w-full rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-blue-500 disabled:opacity-60">Upload</button>
+    <div id="out" class="mt-5 text-sm text-slate-300 break-all"></div>
+    <div class="mt-6 text-right">{admin_link}</div>
+  </div>
+</main>
+<script>
+async function send() {{
+  const f = document.getElementById('file').files[0];
+  if (!f) {{ document.getElementById('out').textContent = '❌ Choose a file first'; return; }}
+  const btn = document.getElementById('btn');
+  const out = document.getElementById('out');
+  btn.disabled = true;
+  out.textContent = 'Uploading...';
+  const fd = new FormData();
+  fd.append('file', f);
+  try {{
+    const res = await fetch('/upload', {{ method: 'POST', body: fd }});
+    const text = await res.text();
+    let data; try {{ data = JSON.parse(text); }} catch {{ data = {{ error: text || ('HTTP ' + res.status) }}; }}
+    if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+    out.innerHTML = '✅ Uploaded<br>Page: <a class="text-blue-400 underline" href="' + data.page + '" target="_blank">' + data.page + '</a><br>Direct: <a class="text-blue-400 underline" href="' + data.direct + '" target="_blank">' + data.direct + '</a>';
+  }} catch (e) {{
+    out.textContent = '❌ ' + e.message;
+  }} finally {{
+    btn.disabled = false;
+  }}
+}}
+</script>
+</body>
+</html>"#,
+        username = html_escape(&user.username),
+        admin_link = admin_link,
+    );
+    Ok(Html(html))
+}
+
+async fn login_page(session: Session, Query(q): Query<LoginQuery>) -> Result<Response, Redirect> {
+    if current_user(&session).await.is_some() {
+        return Err(Redirect::to("/"));
+    }
+    let err_msg = match q.error.as_deref() {
+        Some("not_admin") => r#"<p class="mt-4 text-sm text-rose-400">You do not have admin access.</p>"#,
+        _ => "",
+    };
+    let html = LOGIN_HTML.replace("{{ERR}}", err_msg);
+    Ok(Html(html).into_response())
+}
+
+#[derive(Deserialize, Default)]
+struct LoginQuery {
+    error: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -83,15 +231,19 @@ struct KeyQuery {
 
 async fn upload(
     State(state): State<Arc<AppState>>,
+    session: Session,
     _query: Query<KeyQuery>,
     headers: HeaderMap,
     mut multipart: Multipart,
-) -> Result<impl IntoResponse, ApiError> {
-    while let Some(mut field) = multipart
-        .next_field()
-        .await
-        .map_err(|e| err(StatusCode::BAD_REQUEST, format!("Multipart error: {e}")))?
-    {
+) -> Result<Response, Response> {
+    if let Err(r) = require_login(&session).await {
+        return Err(r.into_response());
+    }
+
+    while let Some(mut field) = match multipart.next_field().await {
+        Ok(f) => f,
+        Err(e) => return Err(err(StatusCode::BAD_REQUEST, format!("Multipart error: {e}")).into_response()),
+    } {
         let field_name = field.name().unwrap_or("").to_string();
 
         if field_name == "file" {
@@ -108,9 +260,10 @@ async fn upload(
             let id = Uuid::new_v4().simple().to_string();
             let file_path = state.data_dir.join(&id);
 
-            let mut file = File::create(&file_path)
-                .await
-                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("Create file: {e}")))?;
+            let mut file = match File::create(&file_path).await {
+                Ok(f) => f,
+                Err(e) => return Err(err(StatusCode::INTERNAL_SERVER_ERROR, format!("Create file: {e}")).into_response()),
+            };
 
             let mut size: u64 = 0;
 
@@ -119,30 +272,21 @@ async fn upload(
                     Ok(Some(chunk)) => {
                         if let Err(e) = file.write_all(&chunk).await {
                             let _ = fs::remove_file(&file_path).await;
-                            return Err(err(
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                format!("Write error: {e}"),
-                            ));
+                            return Err(err(StatusCode::INTERNAL_SERVER_ERROR, format!("Write error: {e}")).into_response());
                         }
                         size += chunk.len() as u64;
                     }
                     Ok(None) => break,
                     Err(e) => {
                         let _ = fs::remove_file(&file_path).await;
-                        return Err(err(
-                            StatusCode::BAD_REQUEST,
-                            format!("Upload interrupted: {e}"),
-                        ));
+                        return Err(err(StatusCode::BAD_REQUEST, format!("Upload interrupted: {e}")).into_response());
                     }
                 }
             }
 
             if let Err(e) = file.flush().await {
                 let _ = fs::remove_file(&file_path).await;
-                return Err(err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Flush error: {e}"),
-                ));
+                return Err(err(StatusCode::INTERNAL_SERVER_ERROR, format!("Flush error: {e}")).into_response());
             }
             drop(file);
 
@@ -154,9 +298,9 @@ async fn upload(
                 uploaded_at: now_secs(),
             };
 
-            save_meta(&state, &meta)
-                .await
-                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("Save meta: {e}")))?;
+            if let Err(e) = save_meta(&state, &meta).await {
+                return Err(err(StatusCode::INTERNAL_SERVER_ERROR, format!("Save meta: {e}")).into_response());
+            }
 
             let base = base_url(&headers, &state);
             let page_url = format!("{}/d/{}", base, id);
@@ -168,11 +312,11 @@ async fn upload(
                 "direct": direct_url,
                 "size": size,
                 "name": meta.original_name
-            })));
+            })).into_response());
         }
     }
 
-    Err(err(StatusCode::BAD_REQUEST, "No 'file' field found"))
+    Err(err(StatusCode::BAD_REQUEST, "No 'file' field found").into_response())
 }
 
 async fn download_page(
@@ -287,6 +431,283 @@ async fn fallback_404() -> impl IntoResponse {
     (StatusCode::NOT_FOUND, "Not found")
 }
 
+// --- Discord OAuth (website login only, no bot) ---
+
+async fn auth_discord(
+    State(state): State<Arc<AppState>>,
+    session: Session,
+) -> Result<Redirect, ApiError> {
+    let (pkce_challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
+
+    let (auth_url, csrf_token) = state
+        .oauth_client
+        .authorize_url(CsrfToken::new_random)
+        .add_scope(Scope::new("identify".to_string()))
+        .set_pkce_challenge(pkce_challenge)
+        .url();
+
+    session
+        .insert("oauth_state", csrf_token.secret().to_string())
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    session
+        .insert("oauth_pkce", pkce_verifier.secret().to_string())
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Redirect::to(auth_url.as_str()))
+}
+
+#[derive(Deserialize)]
+struct AuthCallback {
+    code: String,
+    state: String,
+}
+
+async fn auth_discord_callback(
+    State(state): State<Arc<AppState>>,
+    session: Session,
+    Query(params): Query<AuthCallback>,
+) -> Result<Redirect, ApiError> {
+    let saved_state: Option<String> = session.get("oauth_state").await.unwrap_or(None);
+    let saved_verifier: Option<String> = session.get("oauth_pkce").await.unwrap_or(None);
+
+    let saved_state = saved_state.ok_or_else(|| err(StatusCode::BAD_REQUEST, "Missing state"))?;
+    let saved_verifier =
+        saved_verifier.ok_or_else(|| err(StatusCode::BAD_REQUEST, "Missing PKCE verifier"))?;
+
+    if saved_state != params.state {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid state"));
+    }
+
+    let token = state
+        .oauth_client
+        .exchange_code(AuthorizationCode::new(params.code))
+        .set_pkce_verifier(PkceCodeVerifier::new(saved_verifier))
+        .request_async(&state.http)
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, format!("Token exchange failed: {e}")))?;
+
+    let user_info: serde_json::Value = state
+        .http
+        .get("https://discord.com/api/users/@me")
+        .bearer_auth(token.access_token().secret())
+        .send()
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, format!("User fetch failed: {e}")))?
+        .json()
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, format!("User parse failed: {e}")))?;
+
+    let discord_id = user_info
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+
+    let username = user_info
+        .get("username")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+
+    let avatar = user_info
+        .get("avatar")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    let is_admin = state.admin_discord_ids.iter().any(|id| id == &discord_id);
+
+    let user = UserSession {
+        discord_id,
+        username,
+        avatar,
+        is_admin,
+    };
+
+    session
+        .insert("user", &user)
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    if is_admin {
+        Ok(Redirect::to("/admin"))
+    } else {
+        Ok(Redirect::to("/"))
+    }
+}
+
+async fn logout(session: Session) -> Redirect {
+    let _ = session.clear().await;
+    Redirect::to("/login")
+}
+
+// --- Admin routes ---
+
+async fn admin_dashboard(
+    State(state): State<Arc<AppState>>,
+    session: Session,
+) -> Result<Response, Response> {
+    let user = require_admin(&session).await?;
+    let files = list_metas(&state).await;
+
+    let total_size: u64 = files.iter().map(|f| f.size).sum();
+
+    let rows: String = files
+        .iter()
+        .map(|f| {
+            format!(
+                r#"<tr class="border-b border-slate-800 hover:bg-slate-900/60">
+                    <td class="px-4 py-3 text-sm text-slate-200 break-all">{name}</td>
+                    <td class="px-4 py-3 text-sm text-slate-400">{size}</td>
+                    <td class="px-4 py-3 text-sm text-slate-400">{ts}</td>
+                    <td class="px-4 py-3 text-sm space-x-3">
+                        <a href="/d/{id}" target="_blank" class="text-blue-400 hover:text-blue-300">Page</a>
+                        <a href="/dl/{id}" class="text-emerald-400 hover:text-emerald-300">Download</a>
+                        <button onclick="del('{id}')" class="text-rose-400 hover:text-rose-300">Delete</button>
+                    </td>
+                </tr>"#,
+                name = html_escape(&f.original_name),
+                size = human_size(f.size),
+                ts = f.uploaded_at,
+                id = f.id,
+            )
+        })
+        .collect();
+
+    let html = format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Admin — Raptor Files</title>
+<script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen">
+<header class="border-b border-slate-800 bg-slate-900/60 backdrop-blur">
+  <div class="max-w-6xl mx-auto px-6 py-4 flex items-center justify-between">
+    <div class="flex items-center gap-3">
+      <span class="text-2xl">📦</span>
+      <h1 class="text-xl font-semibold tracking-tight">Raptor Files Admin</h1>
+    </div>
+    <div class="flex items-center gap-4 text-sm">
+      <span class="text-slate-400">Signed in as <span class="text-slate-200 font-medium">{username}</span></span>
+      <a href="/" class="text-slate-300 hover:text-white">Upload page</a>
+      <a href="/auth/logout" class="rounded-lg border border-slate-700 px-3 py-1.5 text-slate-300 hover:border-slate-500 hover:text-white transition">Logout</a>
+    </div>
+  </div>
+</header>
+<main class="max-w-6xl mx-auto px-6 py-10 space-y-8">
+  <section class="grid gap-4 sm:grid-cols-3">
+    <div class="rounded-xl border border-slate-800 bg-slate-900/50 p-5">
+      <div class="text-xs uppercase tracking-wide text-slate-500">Total files</div>
+      <div class="mt-2 text-3xl font-semibold">{file_count}</div>
+    </div>
+    <div class="rounded-xl border border-slate-800 bg-slate-900/50 p-5">
+      <div class="text-xs uppercase tracking-wide text-slate-500">Total size</div>
+      <div class="mt-2 text-3xl font-semibold">{total_size}</div>
+    </div>
+    <div class="rounded-xl border border-slate-800 bg-slate-900/50 p-5">
+      <div class="text-xs uppercase tracking-wide text-slate-500">Public URL</div>
+      <div class="mt-2 text-sm text-slate-300 break-all">{public_url}</div>
+    </div>
+  </section>
+
+  <section class="rounded-xl border border-slate-800 bg-slate-900/40 overflow-hidden">
+    <div class="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+      <h2 class="font-semibold">Uploaded files</h2>
+    </div>
+    <div class="overflow-x-auto">
+      <table class="w-full text-left">
+        <thead class="text-xs uppercase tracking-wide text-slate-500 bg-slate-950/60">
+          <tr>
+            <th class="px-4 py-3">Name</th>
+            <th class="px-4 py-3">Size</th>
+            <th class="px-4 py-3">Uploaded</th>
+            <th class="px-4 py-3">Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows}
+        </tbody>
+      </table>
+    </div>
+  </section>
+</main>
+<script>
+async function del(id) {{
+  if (!confirm('Delete this file permanently?')) return;
+  const res = await fetch('/admin/delete/' + id, {{ method: 'POST' }});
+  if (res.ok) location.reload();
+  else alert('Delete failed');
+}}
+</script>
+</body>
+</html>"#,
+        username = html_escape(&user.username),
+        file_count = files.len(),
+        total_size = human_size(total_size),
+        public_url = html_escape(
+            &state
+                .public_url
+                .clone()
+                .unwrap_or_else(|| "http://localhost:8080".into())
+        ),
+        rows = rows,
+    );
+
+    Ok(Html(html).into_response())
+}
+
+async fn admin_files_json(
+    State(state): State<Arc<AppState>>,
+    session: Session,
+) -> Result<Response, Response> {
+    if let Err(r) = require_admin(&session).await {
+        return Err(r);
+    }
+    let files = list_metas(&state).await;
+    Ok(Json(files).into_response())
+}
+
+async fn admin_delete(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    session: Session,
+) -> Result<Response, Response> {
+    if let Err(r) = require_admin(&session).await {
+        return Err(r);
+    }
+
+    let file_path = state.data_dir.join(&id);
+    let meta_path = state.data_dir.join(format!("{}.json", id));
+
+    if file_path.exists() {
+        let _ = fs::remove_file(&file_path).await;
+    }
+    if meta_path.exists() {
+        let _ = fs::remove_file(&meta_path).await;
+    }
+
+    Ok(Json(json!({ "ok": true })).into_response())
+}
+
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut size = bytes as f64;
+    let mut unit = 0;
+    while size >= 1024.0 && unit < UNITS.len() - 1 {
+        size /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{} {}", bytes, UNITS[0])
+    } else {
+        format!("{:.1} {}", size, UNITS[unit])
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let port: u16 = std::env::var("PORT")
@@ -301,88 +722,109 @@ async fn main() {
         .ok()
         .filter(|s| !s.is_empty());
 
+    let discord_client_id =
+        std::env::var("DISCORD_CLIENT_ID").expect("missing DISCORD_CLIENT_ID");
+    let discord_client_secret =
+        std::env::var("DISCORD_CLIENT_SECRET").expect("missing DISCORD_CLIENT_SECRET");
+    let discord_redirect_uri = std::env::var("DISCORD_REDIRECT_URI")
+        .unwrap_or_else(|_| "https://raptor-files.go.altare.global/auth/discord/callback".into());
+
+    // Allowed admin Discord IDs.
+    // Defaults to the two IDs requested; can also be overridden by ADMIN_DISCORD_IDS="id1,id2".
+    let mut admin_discord_ids: Vec<String> = std::env::var("ADMIN_DISCORD_IDS")
+        .ok()
+        .map(|s| {
+            s.split(',')
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| {
+            vec![
+                "1293505572313894953".to_string(),
+                "1397914359216209944".to_string(),
+            ]
+        });
+
+    if let Ok(single) = std::env::var("ADMIN_DISCORD_ID") {
+        let single = single.trim().to_string();
+        if !single.is_empty() && !admin_discord_ids.contains(&single) {
+            admin_discord_ids.push(single);
+        }
+    }
+
+    println!("Admin Discord IDs: {:?}", admin_discord_ids);
+
+    let oauth_client = BasicClient::new(
+        ClientId::new(discord_client_id),
+        Some(ClientSecret::new(discord_client_secret)),
+        AuthUrl::new("https://discord.com/api/oauth2/authorize".to_string()).unwrap(),
+        Some(TokenUrl::new("https://discord.com/api/oauth2/token".to_string()).unwrap()),
+    )
+    .set_redirect_uri(RedirectUrl::new(discord_redirect_uri).unwrap());
+
+    let http = reqwest::Client::new();
+
     let state = Arc::new(AppState {
         data_dir,
-        public_url,
+        public_url: public_url.clone(),
+        oauth_client,
+        admin_discord_ids,
+        http,
     });
+
+    let secure_cookies = public_url
+        .as_deref()
+        .map(|u| u.starts_with("https://"))
+        .unwrap_or(false);
+
+    let session_layer =
+        SessionManagerLayer::new(MemoryStore::default()).with_secure(secure_cookies);
 
     let app = Router::new()
         .route("/", get(index))
-        .route(
-            "/upload",
-            post(upload).layer(DefaultBodyLimit::disable()),
-        )
+        .route("/login", get(login_page))
+        .route("/upload", post(upload).layer(DefaultBodyLimit::disable()))
         .route("/d/:id", get(download_page))
         .route("/dl/:id", get(download))
+        .route("/auth/discord", get(auth_discord))
+        .route("/auth/discord/callback", get(auth_discord_callback))
+        .route("/auth/logout", get(logout))
+        .route("/admin", get(admin_dashboard))
+        .route("/admin/files", get(admin_files_json))
+        .route("/admin/delete/:id", post(admin_delete))
         .fallback(fallback_404)
+        .layer(session_layer)
         .layer(CorsLayer::permissive())
         .with_state(state);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    println!("Raptor Files listening on http://127.0.0.1:{}", port);
+    println!("Raptor Files listening on http://0.0.0.0:{}", port);
 
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
     axum::serve(listener, app).await.unwrap();
 }
 
-const INDEX_HTML: &str = r#"<!doctype html>
+// --- HTML templates ---
+
+const LOGIN_HTML: &str = r#"<!doctype html>
 <html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Raptor Files</title>
-<style>
-body { background:#0b0d12; color:#e6e8ee; font-family:system-ui,sans-serif; display:flex; align-items:center; justify-content:center; min-height:100vh; margin:0; }
-.card { background:#151923; border:1px solid #262c3a; border-radius:14px; padding:28px; max-width:600px; width:92%; }
-h1 { font-size:20px; margin:0 0 6px; }
-p { color:#8b93a7; font-size:14px; }
-input[type=file] { color:#e6e8ee; margin:6px 0 14px; display:block; }
-button { background:#3b82f6; color:#fff; border:0; padding:12px 18px; border-radius:10px; font-weight:600; cursor:pointer; }
-button:disabled { opacity:0.6; cursor:not-allowed; }
-button:hover:not(:disabled) { background:#2563eb; }
-#out { margin-top:18px; font-size:14px; word-break:break-all; }
-a { color:#7fb0ff; }
-.urlbox { background:#0f131b; padding:10px; border-radius:8px; margin-top:8px; font-size:12px; color:#a7b0c4; }
-</style>
+<title>Login — Raptor Files</title>
+<script src="https://cdn.tailwindcss.com"></script>
 </head>
-<body>
-<div class="card">
-<h1>📦 Raptor Files</h1>
-<p>Fast self-hosted file drop.</p>
-<input id="file" type="file">
-<button id="btn" onclick="send()">Upload</button>
-<div id="out"></div>
+<body class="bg-slate-950 text-slate-100 min-h-screen flex items-center justify-center">
+<div class="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900/70 p-8 shadow-xl text-center">
+  <div class="text-4xl mb-4">🔐</div>
+  <h1 class="text-2xl font-semibold mb-2">Sign in to Raptor Files</h1>
+  <p class="text-sm text-slate-400 mb-8">Use your Discord account to access this website.</p>
+  <a href="/auth/discord" class="inline-flex items-center justify-center gap-2 w-full rounded-lg bg-indigo-600 px-5 py-3 text-sm font-semibold text-white hover:bg-indigo-500 transition">
+    Login with Discord
+  </a>
+  {{ERR}}
 </div>
-<script>
-async function send() {
-  const f = document.getElementById('file').files[0];
-  if (!f) {
-    document.getElementById('out').textContent = '❌ Choose a file first';
-    return;
-  }
-  const btn = document.getElementById('btn');
-  const out = document.getElementById('out');
-  btn.disabled = true;
-  out.textContent = 'Uploading...';
-  const fd = new FormData();
-  fd.append('file', f);
-  try {
-    const res = await fetch('/upload', { method: 'POST', body: fd });
-    const text = await res.text();
-    let data;
-    try { data = JSON.parse(text); } catch { data = { error: text || ('HTTP ' + res.status) }; }
-    if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
-    out.innerHTML =
-      '✅ Uploaded<br>' +
-      'Page: <a href="' + data.page + '" target="_blank">' + data.page + '</a><br>' +
-      'Direct: <a href="' + data.direct + '" target="_blank">' + data.direct + '</a>' +
-      '<div class="urlbox">' + data.direct + '</div>';
-  } catch (e) {
-    out.textContent = '❌ ' + e.message;
-  } finally {
-    btn.disabled = false;
-  }
-}
-</script>
 </body>
 </html>"#;
